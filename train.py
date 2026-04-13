@@ -34,6 +34,9 @@ def train_model():
                         face_samples.append(img_numpy)
                         ids.append(user_id)
 
+    if len(face_samples) < 2:
+        raise ValueError("Not enough training images. Add at least 2 face samples before training.")
+
     recognizer.train(face_samples, np.array(ids))
     recognizer.write("trainer.yml")
 

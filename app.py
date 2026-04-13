@@ -7,6 +7,9 @@ import shutil
 import threading
 from datetime import datetime
 import csv
+import smtplib
+from email.message import EmailMessage
+import numpy as np
 
 from train import train_model
 
@@ -14,6 +17,8 @@ from train import train_model
 class FaceRecognitionApp:
     def __init__(self, window, window_title):
         self.window = window
+        self.admin_authenticated = False
+        self.admin_password = os.getenv("APP_ADMIN_PASSWORD", "admin123")
 
         self.BG_COLOR = "#2E2E2E"
         self.TEXT_COLOR = "#FFFFFF"
@@ -39,8 +44,10 @@ class FaceRecognitionApp:
         self.btn_frame = tk.Frame(window, bg=self.BG_COLOR)
         self.btn_frame.pack(pady=20)
 
-        buttons = {
+        self.button_commands = {
+            "Admin Mode": self.toggle_admin_mode,
             "Add New User": self.add_user,
+            "Add Banned User": self.add_banned_user,
             "Delete User": self.delete_user,
             "Train Model": self.train_model_gui,
             "Start System": self.start_system,
@@ -50,11 +57,10 @@ class FaceRecognitionApp:
         }
 
         self.buttons = {}
-        for i, (text, command) in enumerate(buttons.items()):
+        for text, command in self.button_commands.items():
             btn = tk.Button(self.btn_frame, text=text, command=command, font=self.FONT_BTN,
                             fg=self.TEXT_COLOR, bg=self.BTN_COLOR, activebackground=self.BTN_HOVER,
                             activeforeground=self.TEXT_COLOR, relief=tk.FLAT, width=18, height=1, pady=5)
-            btn.grid(row=i // 4, column=i % 4, padx=10, pady=8)
             btn.bind("<Enter>", self.on_btn_enter)
             btn.bind("<Leave>", self.on_btn_leave)
             self.buttons[text] = btn
@@ -62,6 +68,8 @@ class FaceRecognitionApp:
         self.buttons["Stop System"].config(state=tk.DISABLED)
         self.buttons["Start System"].config(bg=self.SUCCESS_COLOR)
         self.buttons["Delete User"].config(bg=self.ERROR_COLOR)
+        self.admin_buttons = ("Add New User", "Add Banned User", "Delete User", "Train Model", "View Access Log")
+        self._refresh_button_layout()
 
         self.status_label = tk.Label(window, text="Status: Idle", font=self.FONT_NORMAL, bg=self.BG_COLOR,
                                      fg=self.TEXT_COLOR, anchor='w')
@@ -70,13 +78,25 @@ class FaceRecognitionApp:
         self.cap = None
         self.is_running = False
         self.recognizer = cv2.face.LBPHFaceRecognizer_create()
+        self.banned_recognizer = cv2.face.LBPHFaceRecognizer_create()
+        self.model_loaded = False
+        self.banned_model_loaded = False
         self.is_testing = False
         self.face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
         self.label_map = {}
+        self.banned_label_map = {}
         self.LOG_FILE = "access_log.csv"
+        self.BANNED_LOG_FILE = "banned_access_log.csv"
+        self.banned_log_dir = "banned_logs"
+        self.banned_dataset_path = os.getenv("BANNED_DATASET_PATH", "banned_dataset")
+        self.ban_match_threshold = float(os.getenv("BANNED_MATCH_THRESHOLD", "70"))
+        self.ban_alert_cooldown_seconds = int(os.getenv("BANNED_ALERT_COOLDOWN_SECONDS", "120"))
+        self.last_ban_alert_times = {}
         self.is_collecting = False
         self.collection_username = None
         self.collection_count = 0
+        self.collection_dataset_root = "dataset"
+        self.collection_is_banned = False
 
         self.collection_poses = ["Center", "Left", "Right", "Up", "Down"]
         self.current_pose_index = 0
@@ -86,6 +106,8 @@ class FaceRecognitionApp:
         self.pose_delay = 2
 
         os.makedirs("unauthorized", exist_ok=True)
+        os.makedirs(self.banned_log_dir, exist_ok=True)
+        os.makedirs(self.banned_dataset_path, exist_ok=True)
 
         self.window.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -98,18 +120,85 @@ class FaceRecognitionApp:
                                                                                                                'text'] == 'Delete User' else self.BTN_COLOR
         e.widget['background'] = original_color
 
+    def toggle_admin_mode(self):
+        if self.admin_authenticated:
+            self.admin_authenticated = False
+            self._set_admin_buttons_state(False)
+            self._refresh_button_layout()
+            self.status_label.config(text="Status: Idle")
+            self.buttons["Admin Mode"].config(text="Admin Mode")
+            return
+
+        password = simpledialog.askstring("Admin Authentication", "Enter admin password:",
+                                          parent=self.window, show="*")
+        if password is None:
+            return
+
+        if password == self.admin_password:
+            self.admin_authenticated = True
+            self._set_admin_buttons_state(True)
+            self._refresh_button_layout()
+            self.status_label.config(text="Status: Admin Mode Enabled")
+            self.buttons["Admin Mode"].config(text="Exit Admin")
+            messagebox.showinfo("Success", "Admin mode enabled.", parent=self.window)
+        else:
+            messagebox.showerror("Error", "Invalid admin password.", parent=self.window)
+
+    def _set_admin_buttons_state(self, enabled):
+        state = tk.NORMAL if enabled else tk.DISABLED
+        for button_name in self.admin_buttons:
+            self.buttons[button_name].config(state=state)
+
+    def _refresh_button_layout(self):
+        for button in self.buttons.values():
+            button.grid_forget()
+
+        visible_buttons = ["Admin Mode"]
+        if self.admin_authenticated:
+            visible_buttons.extend(["Add New User", "Add Banned User", "Delete User", "Train Model", "View Access Log"])
+        visible_buttons.extend(["Start System", "Stop System", "Test System"])
+
+        for i, button_name in enumerate(visible_buttons):
+            self.buttons[button_name].grid(row=i // 4, column=i % 4, padx=10, pady=8)
+
+    def ensure_admin_mode(self):
+        if self.admin_authenticated:
+            return True
+
+        messagebox.showwarning("Admin Required", "Enable Admin Mode to use this action.", parent=self.window)
+        return False
+
     def add_user(self):
+        if not self.ensure_admin_mode():
+            return
+
         username = simpledialog.askstring("Input", "Enter username:", parent=self.window)
         if not username:
             return
 
+        self.start_user_collection(username=username, dataset_root="dataset", is_banned=False)
+
+    def add_banned_user(self):
+        if not self.ensure_admin_mode():
+            return
+
+        username = simpledialog.askstring("Input", "Enter banned person's name:", parent=self.window)
+        if not username:
+            return
+
+        self.start_user_collection(username=username, dataset_root=self.banned_dataset_path, is_banned=True)
+
+    def start_user_collection(self, username, dataset_root, is_banned):
         self.collection_username = username
+        self.collection_dataset_root = dataset_root
+        self.collection_is_banned = is_banned
+
         self.collection_count = 0
         self.current_pose_index = 0
         self.pose_start_time = 0
         self.is_collecting = True
 
-        user_path = os.path.join("dataset", self.collection_username)
+        user_path = os.path.join(self.collection_dataset_root, self.collection_username)
         os.makedirs(user_path, exist_ok=True)
 
         self.cap = cv2.VideoCapture(0)
@@ -121,11 +210,15 @@ class FaceRecognitionApp:
         for btn in self.buttons.values():
             btn.config(state=tk.DISABLED)
 
+        role_text = "banned user" if self.collection_is_banned else "authorized user"
         self.status_label.config(
-            text=f"Status: Collecting images for {self.collection_username}. Please look at the camera.")
+            text=f"Status: Collecting images for {role_text} {self.collection_username}. Please look at the camera.")
         self.update_frame()
 
     def delete_user(self):
+        if not self.ensure_admin_mode():
+            return
+
         dataset_path = "dataset"
         if not os.path.exists(dataset_path) or not os.listdir(dataset_path):
             messagebox.showinfo("Info", "No users found in the dataset to delete.", parent=self.window)
@@ -182,6 +275,9 @@ class FaceRecognitionApp:
         cancel_button.pack(pady=5)
 
     def train_model_gui(self):
+        if not self.ensure_admin_mode():
+            return
+
         self.status_label.config(text="Status: Training model...")
         self.window.update_idletasks()
         try:
@@ -197,15 +293,11 @@ class FaceRecognitionApp:
 
     def start_system(self):
         if not os.path.exists("trainer.yml") or not os.path.exists("labels.txt"):
-            messagebox.showerror("Error", "Model not found. Please train the model first.")
+            messagebox.showerror("Error", "No users in the database, please add some by clicking 'Add New User'.")
             return
 
-        self.recognizer.read("trainer.yml")
-        self.label_map.clear()
-        with open("labels.txt", "r") as f:
-            for line in f:
-                id_, name = line.strip().split(",")
-                self.label_map[int(id_)] = name
+        self.load_model()
+        self.load_banned_model()
 
         self.cap = cv2.VideoCapture(0)
         if not self.cap.isOpened():
@@ -227,6 +319,7 @@ class FaceRecognitionApp:
 
         for text, btn in self.buttons.items():
             btn.config(state=tk.NORMAL if text != "Stop System" else tk.DISABLED)
+        self._set_admin_buttons_state(self.admin_authenticated)
         self.status_label.config(text="Status: Idle")
 
     def update_frame(self):
@@ -238,16 +331,11 @@ class FaceRecognitionApp:
             self.update_recognition_frame()
 
     def test_system(self):
-        if not os.path.exists("trainer.yml") or not os.path.exists("labels.txt"):
-            messagebox.showerror("Error", "Model not found. Please train the model first.")
-            return
-
-        self.recognizer.read("trainer.yml")
-        self.label_map.clear()
-        with open("labels.txt", "r") as f:
-            for line in f:
-                id_, name = line.strip().split(",")
-                self.label_map[int(id_)] = name
+        self.model_loaded = False
+        self.banned_model_loaded = False
+        if os.path.exists("trainer.yml") and os.path.exists("labels.txt"):
+            self.load_model()
+        self.load_banned_model()
 
         self.cap = cv2.VideoCapture(0)
         if not self.cap.isOpened():
@@ -262,6 +350,138 @@ class FaceRecognitionApp:
         self.status_label.config(text="Status: Test Mode Running...")
         self.update_frame()
 
+    def load_model(self):
+        self.recognizer.read("trainer.yml")
+        self.label_map.clear()
+        with open("labels.txt", "r") as f:
+            for line in f:
+                id_, name = line.strip().split(",")
+                self.label_map[int(id_)] = name
+        self.model_loaded = True
+
+    def load_banned_model(self):
+        self.banned_label_map.clear()
+        self.banned_model_loaded = False
+
+        if not os.path.isdir(self.banned_dataset_path):
+            return
+
+        face_samples = []
+        ids = []
+        current_id = 0
+
+        for name in sorted(os.listdir(self.banned_dataset_path)):
+            person_path = os.path.join(self.banned_dataset_path, name)
+            if not os.path.isdir(person_path):
+                continue
+
+            self.banned_label_map[current_id] = name
+            for file_name in os.listdir(person_path):
+                if not file_name.lower().endswith((".jpg", ".jpeg", ".png")):
+                    continue
+
+                img_path = os.path.join(person_path, file_name)
+                img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+                if img is None:
+                    continue
+
+                img = cv2.equalizeHist(img)
+                img = cv2.resize(img, (200, 200))
+                face_samples.append(img)
+                ids.append(current_id)
+
+            current_id += 1
+
+        if len(face_samples) < 2:
+            print("[WARN] Banned model not loaded: need at least 2 face samples in banned dataset.")
+            return
+
+        try:
+            self.banned_recognizer.train(face_samples, np.array(ids))
+            self.banned_model_loaded = True
+        except cv2.error as e:
+            print(f"[ERROR] Failed to train banned model: {e}")
+            self.banned_model_loaded = False
+
+    def predict_banned_face(self, face_roi):
+        if not self.banned_model_loaded:
+            return False, None, None
+
+        banned_id, banned_confidence = self.banned_recognizer.predict(face_roi)
+        banned_name = self.banned_label_map.get(banned_id)
+
+        if banned_name is None:
+            return False, None, None
+
+        return banned_confidence < self.ban_match_threshold, banned_name, banned_confidence
+
+    def save_banned_snapshot(self, frame, banned_name):
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_name = banned_name.replace(" ", "_")
+        img_name = f"ban_{safe_name}_{timestamp}.jpg"
+        img_path = os.path.join(self.banned_log_dir, img_name)
+        cv2.imwrite(img_path, frame)
+        return img_path, timestamp
+
+    def should_send_ban_alert(self, banned_name):
+        now = datetime.now()
+        last_sent = self.last_ban_alert_times.get(banned_name)
+        if last_sent and (now - last_sent).total_seconds() < self.ban_alert_cooldown_seconds:
+            return False
+        self.last_ban_alert_times[banned_name] = now
+        return True
+
+    def send_ban_alert_email(self, banned_name, timestamp, image_path):
+        smtp_host = os.getenv("SMTP_HOST")
+        smtp_port = int(os.getenv("SMTP_PORT", "587"))
+        smtp_user = os.getenv("SMTP_USER")
+        smtp_password = os.getenv("SMTP_PASSWORD")
+        smtp_use_tls = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
+        mail_from = os.getenv("ALERT_EMAIL_FROM", smtp_user if smtp_user else "")
+        mail_to_raw = os.getenv("ALERT_EMAIL_TO", "")
+        recipients = [email.strip() for email in mail_to_raw.split(",") if email.strip()]
+
+        if not smtp_host or not recipients or not mail_from:
+            print("[WARN] Ban alert email skipped: missing SMTP_HOST/ALERT_EMAIL_TO/ALERT_EMAIL_FROM.")
+            return
+
+        msg = EmailMessage()
+        msg["Subject"] = f"Banned Person Detected: {banned_name}"
+        msg["From"] = mail_from
+        msg["To"] = ", ".join(recipients)
+        msg.set_content(
+            f"A banned person was detected by Smart Door Lock System.\n\n"
+            f"Name: {banned_name}\n"
+            f"Timestamp: {timestamp}\n"
+            f"Snapshot: {image_path}\n"
+        )
+
+        try:
+            with open(image_path, "rb") as img_file:
+                img_data = img_file.read()
+            msg.add_attachment(img_data, maintype="image", subtype="jpeg", filename=os.path.basename(image_path))
+        except OSError as e:
+            print(f"[WARN] Could not attach banned snapshot: {e}")
+
+        try:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+                if smtp_use_tls:
+                    server.starttls()
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
+            print(f"[INFO] Ban alert email sent for {banned_name}")
+        except Exception as e:
+            print(f"[ERROR] Failed to send ban alert email: {e}")
+
+    def log_banned_attempt(self, timestamp, banned_name, image_path, confidence):
+        file_exists = os.path.isfile(self.BANNED_LOG_FILE)
+        with open(self.BANNED_LOG_FILE, "a", newline="") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(["Timestamp", "Name", "Confidence", "ImagePath"])
+            writer.writerow([timestamp, banned_name, f"{confidence:.2f}", image_path])
+
     def process_recognition_frame(self, test_mode=False):
         """
         Core logic for face detection and recognition.
@@ -275,6 +495,18 @@ class FaceRecognitionApp:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces = self.face_cascade.detectMultiScale(gray, 1.3, 5)
 
+        if test_mode and not self.model_loaded:
+            overlay_text = f"Test Mode - Camera OK | Faces detected: {len(faces)}"
+            cv2.putText(frame, overlay_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+
+            for (x, y, w, h) in faces:
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 255), 2)
+                cv2.putText(frame, "Unknown", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+
+            self.display_image(frame)
+            self.window.after(10, self.update_test_frame)
+            return
+
         faces_to_process = faces if test_mode else (faces[:1] if len(faces) > 0 else [])
 
         face_detected_in_normal_mode = False
@@ -283,6 +515,30 @@ class FaceRecognitionApp:
             face_roi = gray[y:y + h, x:x + w]
             face_roi = cv2.equalizeHist(face_roi)
             face_roi = cv2.resize(face_roi, (200, 200))
+
+            is_banned, banned_name, banned_confidence = self.predict_banned_face(face_roi)
+
+            if is_banned:
+                status = f"ACCESS DENIED - BANNED: {banned_name}"
+                color = (0, 0, 255)
+                print(f"[DEBUG] Banned face detected: {banned_name} (Confidence: {banned_confidence:.2f})")
+
+                image_path, timestamp = self.save_banned_snapshot(frame, banned_name)
+                self.log_banned_attempt(timestamp, banned_name, image_path, banned_confidence)
+
+                if self.should_send_ban_alert(banned_name):
+                    self.send_ban_alert_email(banned_name, timestamp, image_path)
+
+                if not test_mode:
+                    messagebox.showwarning("Access Denied", f"Banned person detected: {banned_name}")
+
+                self.log_attempt(banned_name, status)
+                cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+                cv2.putText(frame, status, (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+                if not test_mode:
+                    face_detected_in_normal_mode = True
+                continue
 
             id_, confidence = self.recognizer.predict(face_roi)
             name = self.label_map.get(id_, "Unknown")
@@ -400,7 +656,7 @@ class FaceRecognitionApp:
             face_img = gray[y:y + h, x:x + w]
             face_img = cv2.equalizeHist(face_img)
             face_img = cv2.resize(face_img, (200, 200))
-            img_path = os.path.join("dataset", self.collection_username,
+            img_path = os.path.join(self.collection_dataset_root, self.collection_username,
                                     f"{self.collection_username}_{self.collection_count + 1}.jpg")
             cv2.imwrite(img_path, face_img)
             self.collection_count += 1
@@ -415,11 +671,18 @@ class FaceRecognitionApp:
         self.display_image(frame)
 
         if self.collection_count >= self.NUM_IMAGES_TO_COLLECT:
+            was_banned_collection = self.collection_is_banned
+            collected_name = self.collection_username
             self.stop_collection()
 
-            if messagebox.askyesno("Success",
-                                   f"Dataset created for {self.collection_username}.\n\nDo you want to retrain the model now?"):
-                self.train_model_gui()
+            if was_banned_collection:
+                self.load_banned_model()
+                messagebox.showinfo("Success",
+                                    f"Banned dataset created for {collected_name}. Banned list is refreshed.")
+            else:
+                if messagebox.askyesno("Success",
+                                       f"Dataset created for {collected_name}.\n\nDo you want to retrain the model now?"):
+                    self.train_model_gui()
         else:
             self.window.after(100, self.update_collection_frame)
 
@@ -441,11 +704,15 @@ class FaceRecognitionApp:
         if self.cap:
             self.cap.release()
 
+        self.collection_dataset_root = "dataset"
+        self.collection_is_banned = False
+
         self.video_label.config(image='', bg=self.BG_COLOR)
         self.status_label.config(text="Status: Idle")
 
         for text, btn in self.buttons.items():
             btn.config(state=tk.NORMAL if text != "Stop System" else tk.DISABLED)
+        self._set_admin_buttons_state(self.admin_authenticated)
 
     def log_attempt(self, name, status):
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -457,6 +724,9 @@ class FaceRecognitionApp:
             writer.writerow([now, name, status])
 
     def view_access_log(self):
+        if not self.ensure_admin_mode():
+            return
+
         if not os.path.exists(self.LOG_FILE):
             messagebox.showinfo("Info", "Access log is empty.", parent=self.window)
             return
